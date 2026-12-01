@@ -267,8 +267,13 @@ def _apply(frame, mask, mode, strength):
     region = frame[y1:y2, x1:x2]
     h, w = region.shape[:2]
     if mode == "blur":
-        k = max(3, int(max(h, w) * strength / 100.0) | 1)
-        proc = cv2.GaussianBlur(cv2.GaussianBlur(region, (k, k), 0), (k, k), 0)
+        # blur a small copy and upscale: same look, ~100x less work than a huge kernel
+        sc = min(1.0, 96.0 / max(h, w))
+        sw, sh = max(4, int(w * sc)), max(4, int(h * sc))
+        small = cv2.resize(region, (sw, sh), interpolation=cv2.INTER_AREA)
+        k = max(3, int(max(sw, sh) * strength / 100.0) | 1)
+        small = cv2.GaussianBlur(cv2.GaussianBlur(small, (k, k), 0), (k, k), 0)
+        proc = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
     elif mode == "pixelate":
         cells = max(3, int(round(24 - strength * 0.21)))
         small = cv2.resize(region, (cells, max(2, int(cells * h / max(w, 1)))),
@@ -283,9 +288,8 @@ def _apply(frame, mask, mode, strength):
         mean = region[sel].mean(0) if sel.any() else region.reshape(-1, 3).mean(0)
         proc = np.broadcast_to(mean, region.shape).copy()
     m = mask[y1:y2, x1:x2, None]
-    out = frame.copy()
-    out[y1:y2, x1:x2] = region * (1 - m) + proc * m
-    return out
+    frame[y1:y2, x1:x2] = region * (1 - m) + proc * m  # in place
+    return frame
 
 
 # ---------------------------------------------------------------- node
@@ -344,7 +348,10 @@ class FaceMaskVideo:
         if not enabled:
             return (images, torch.zeros((B, H, W)), "disabled — passthrough")
 
-        frames = images.detach().cpu().float().numpy()
+        import time
+        t0 = time.time()
+        out_t = images.detach().cpu().float().clone()  # single output buffer, edited in place
+        frames = out_t.numpy()
         frames_u8 = [(np.clip(f, 0, 1) * 255).astype(np.uint8) for f in frames]
 
         # YuNet always runs: it gives the mouth landmarks (and is the fallback detector)
@@ -389,7 +396,6 @@ class FaceMaskVideo:
                 per_frame.append(items)
 
         masks = np.zeros((B, H, W), np.float32)
-        out = np.empty_like(frames)
         covered = 0
         for i in range(B):
             m = masks[i]
@@ -399,15 +405,18 @@ class FaceMaskVideo:
                                          mouth_front, front_tilt, mouth_dir, fan_up), out=m)
             if feather > 0 and m.max() > 0:
                 k = feather * 2 + 1
-                m[:] = np.clip(cv2.GaussianBlur(m, (k, k), 0) * 1.3, 0, 1)
+                ys, xs = np.where(m > 0)
+                y1, y2 = max(0, ys.min() - k), min(H, ys.max() + k + 1)
+                x1, x2 = max(0, xs.min() - k), min(W, xs.max() + k + 1)
+                m[y1:y2, x1:x2] = np.clip(cv2.GaussianBlur(m[y1:y2, x1:x2], (k, k), 0) * 1.3, 0, 1)
             covered += m.max() > 0
-            out[i] = _apply(frames[i], m, mode, strength)
+            _apply(frames[i], m, mode, strength)
 
         info = (f"detector={used} | frames={B} | faces found on {raw_hits} | "
                 f"mouth landmarks on {mouth_hits} | masked {covered}/{B}"
-                f"{' | mouth kept' if keep_mouth else ''}")
+                f"{' | mouth kept' if keep_mouth else ''} | {W}x{H} | {time.time() - t0:.1f}s")
         print(f"[FaceMaskVideo] {info}")
-        return (torch.from_numpy(out).to(images.dtype), torch.from_numpy(masks), info)
+        return (out_t.to(images.dtype), torch.from_numpy(masks), info)
 
 
 NODE_CLASS_MAPPINGS = {"FaceMaskVideo": FaceMaskVideo}
